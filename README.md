@@ -1,5 +1,17 @@
 # Agent Studio
 
+> **Status: no longer maintained (November 2026).**
+> I built agent-studio to learn how multi-agent orchestration works: a manager
+> agent delegating to specialists, with permissions, sandboxed tools, and an
+> audit log. Since then, Claude Code added native subagents with per-agent
+> tools, models, permissions and hooks, which cover most of what this does,
+> and do it faster. I've stopped developing agent-studio and moved my focus to
+> [claude-agency](https://github.com/anjolok1997/claude-agency), which builds
+> on Claude Code's subagents instead of re-implementing them.
+>
+> The code still runs, but it's slow (it starts a new Claude CLI process for
+> every call). It's here as a record of what I built and learned.
+
 A wrapper around Claude that coordinates specialist AI agents to handle multi-step tasks. You describe what you need, discuss the approach with a manager agent, and a team of specialists does the work — using the tools you've already connected to Claude.
 
 It's not a replacement for Claude. It's a way to use your existing Claude subscription more efficiently for bigger tasks.
