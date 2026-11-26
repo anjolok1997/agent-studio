@@ -29,6 +29,24 @@ class LLMResponse:
     stop_reason: str = "end_turn"
 
 
+CONTEXT_LIMITS = {
+    "claude-haiku-4-5-20251001": 200_000,
+    "claude-sonnet-4-6": 200_000,
+    "claude-opus-4-6": 200_000,
+    "haiku": 200_000,
+    "sonnet": 200_000,
+    "opus": 200_000,
+}
+
+# Leave headroom for the response — don't fill 100% of the context
+CONTEXT_SAFETY_MARGIN = 0.85
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token estimate: ~4 chars per token for English text."""
+    return len(text) // 4
+
+
 class LLM:
     """
     Unified LLM interface. Just call(system, prompt) -> text.
@@ -67,6 +85,26 @@ class LLM:
     def call(self, system: str, prompt: str, max_tokens: int = 2048,
              tools: list = None, messages: list = None) -> LLMResponse:
         """Call the LLM. Pass tools for MCP tool-calling support."""
+        # Context window validation — warn and truncate if too large
+        context_limit = CONTEXT_LIMITS.get(self.model, 200_000)
+        safe_limit = int(context_limit * CONTEXT_SAFETY_MARGIN)
+        input_estimate = estimate_tokens(system) + estimate_tokens(prompt)
+
+        if input_estimate > safe_limit:
+            overage = input_estimate - safe_limit
+            # Truncate the prompt (not system) to fit
+            chars_to_trim = overage * 4
+            original_len = len(prompt)
+            prompt = prompt[:len(prompt) - chars_to_trim]
+            import sys
+            print(f"\n  \033[33m⚠ Input too large (~{input_estimate:,} tokens, limit ~{safe_limit:,}). "
+                  f"Trimmed prompt from {original_len:,} to {len(prompt):,} chars.\033[0m",
+                  file=sys.stderr)
+        elif input_estimate > safe_limit * 0.9:
+            import sys
+            print(f"\n  \033[2m⚠ Input approaching context limit (~{input_estimate:,} / ~{safe_limit:,} tokens)\033[0m",
+                  file=sys.stderr)
+
         if self.provider == "cli":
             return self._call_cli(system, prompt, max_tokens)
         else:

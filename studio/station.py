@@ -6,20 +6,25 @@ Uses LLM.call() — no SDK-specific interfaces.
 When MCP tools are available, workers can call them during execution.
 """
 
+import threading
+
 from .llm import LLM
 from .events import EventEmitter
 from .permissions import PermissionGuard
 from .agent_loader import AgentLoader
 
 
-# Shared loader instance
+# Shared loader instance (thread-safe initialization)
 _default_loader: AgentLoader = None
+_loader_lock = threading.Lock()
 
 
 def _get_loader() -> AgentLoader:
     global _default_loader
     if _default_loader is None:
-        _default_loader = AgentLoader()
+        with _loader_lock:
+            if _default_loader is None:
+                _default_loader = AgentLoader()
     return _default_loader
 
 
@@ -177,8 +182,12 @@ class Station:
                 self.emitter.emit("worker.tool_called", {
                     "agent": agent_type, "tool": tc["name"], "mcp": True,
                 })
-                result = self.mcp_bridge.call_tool(tc["name"], tc["input"], agent_type)
-                print(f"      [{agent_type}] mcp:{tc['name']} -> {len(result)} chars")
+                try:
+                    result = self.mcp_bridge.call_tool(tc["name"], tc["input"], agent_type)
+                    print(f"      [{agent_type}] mcp:{tc['name']} -> {len(result)} chars")
+                except Exception as e:
+                    result = f"[ERROR] Tool {tc['name']} failed: {e}"
+                    print(f"      [{agent_type}] mcp:{tc['name']} -> ERROR: {e}")
                 tool_results.append({
                     "type": "tool_result",
                     "tool_use_id": tc["id"],

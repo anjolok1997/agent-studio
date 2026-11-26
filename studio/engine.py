@@ -131,6 +131,7 @@ class Engine:
         provider: str = "auto",
         mcp_config_path: str = None,
         use_claude_integrations: bool = False,
+        auto_approve: bool = False,
     ):
         self.manager_llm = llm or LLM(provider=provider, model=manager_model)
         self.emitter = emitter or EventEmitter()
@@ -161,7 +162,7 @@ class Engine:
 
         # Lightweight LLM for tasks that don't need full worker power
         self._haiku_llm = LLM(provider=provider, model="claude-haiku-4-5-20251001")
-        self.quality_gate = QualityGate(emitter=self.emitter)
+        self.quality_gate = QualityGate(emitter=self.emitter, auto_approve=auto_approve)
 
     def _show_spending(self):
         """Print live spending status and any new warnings."""
@@ -183,27 +184,31 @@ class Engine:
         self.spending.track(summary_response.input_tokens, summary_response.output_tokens, "summarizer")
         return summary_response.text.strip()
 
-    def _build_worker_prompt(self, subtask: str, completed: list[tuple]) -> str:
-        """Add summarized prior results as context so workers can build on each other."""
-        if not completed:
-            return subtask
-        context_parts = []
-        for prev_agent, prev_task, prev_result in completed:
-            # Use summary for large outputs, raw text for small ones
-            if len(prev_result) > 500:
-                summary = self._summarize_result(prev_agent, prev_result)
-                context_parts.append(
-                    f"--- Summary from {prev_agent} ({prev_task[:80]}) ---\n{summary}"
-                )
-            else:
-                context_parts.append(
-                    f"--- Output from {prev_agent} ({prev_task[:80]}) ---\n{prev_result}"
-                )
-        return (
-            f"{subtask}\n\n"
-            f"CONTEXT FROM PREVIOUS WORK:\n"
-            f"{''.join(context_parts)}"
-        )
+    def _build_worker_prompt(self, subtask: str, completed: list[tuple],
+                             materials_summary: str = "") -> str:
+        """Add summarized prior results as context so workers can build on each other.
+        Uses materials_summary instead of re-sending full goal materials."""
+        parts = [subtask]
+
+        if materials_summary:
+            parts.append(f"\nPROJECT CONTEXT:\n{materials_summary}")
+
+        if completed:
+            context_parts = []
+            for prev_agent, prev_task, prev_result in completed:
+                # Use summary for large outputs, raw text for small ones
+                if len(prev_result) > 500:
+                    summary = self._summarize_result(prev_agent, prev_result)
+                    context_parts.append(
+                        f"--- Summary from {prev_agent} ({prev_task[:80]}) ---\n{summary}"
+                    )
+                else:
+                    context_parts.append(
+                        f"--- Output from {prev_agent} ({prev_task[:80]}) ---\n{prev_result}"
+                    )
+            parts.append(f"\nCONTEXT FROM PREVIOUS WORK:\n{''.join(context_parts)}")
+
+        return "\n\n".join(parts)
 
     def _run_single(self, delegation: dict, agents: list[str],
                     conversation: list[str], completed: list[tuple]) -> str | None:
@@ -224,8 +229,8 @@ class Engine:
         })
         self.audit.log_delegation(subtask, agent_type)
 
-        # Give the worker context from prior results
-        worker_prompt = self._build_worker_prompt(subtask, completed)
+        # Give the worker context from prior results + summarized materials
+        worker_prompt = self._build_worker_prompt(subtask, completed, self._materials_context)
 
         result = self.quality_gate.validate_with_retries(
             subtask=worker_prompt, agent_type=agent_type, station=self.station,
@@ -235,9 +240,17 @@ class Engine:
         self.spending.track(self.station.last_input_tokens, self.station.last_output_tokens, f"worker:{agent_type}")
         self._show_spending()
 
+        # Flag errors so manager knows this subtask failed
+        is_error = result.strip().startswith("[ERROR]") or result.strip().startswith("[Skipped")
+        if is_error:
+            print(f"  {RED}⚠ Worker {agent_type} returned an error:{RESET} {result[:200]}")
+
         completed.append((agent_type, subtask, result))
         conversation.append(f"DELEGATE: [{agent_type}] {subtask}")
-        conversation.append(f"[Result from {agent_type}]: {result[:2000]}")
+        if is_error:
+            conversation.append(f"[FAILED — {agent_type}]: {result[:2000]}")
+        else:
+            conversation.append(f"[Result from {agent_type}]: {result[:2000]}")
         return result
 
     def _run_parallel(self, batch: list[dict], agents: list[str],
@@ -301,11 +314,16 @@ class Engine:
             self.station.artifacts.extend(station.artifacts)
             self.spending.track(station.last_input_tokens, station.last_output_tokens, f"worker:{agent_key}")
 
-        # Feed all results back to conversation
+        # Feed all results back to conversation, flagging errors clearly
         for agent_type, (subtask, result) in results.items():
             completed.append((agent_type, subtask, result))
             conversation.append(f"PARALLEL: [{agent_type}] {subtask}")
-            conversation.append(f"[Result from {agent_type}]: {result[:2000]}")
+            is_error = result.strip().startswith("[ERROR]") or result.strip().startswith("[Skipped")
+            if is_error:
+                print(f"  {RED}⚠ Worker {agent_type} failed:{RESET} {result[:200]}")
+                conversation.append(f"[FAILED — {agent_type}]: {result[:2000]}")
+            else:
+                conversation.append(f"[Result from {agent_type}]: {result[:2000]}")
 
         print(f"  {GREEN}All {len(results)} parallel tasks complete.{RESET}")
         self._show_spending()
@@ -421,6 +439,26 @@ To assign work, respond with one of:
 You MUST delegate at least one task before saying DONE.
 After each result, decide: delegate more or DONE.{' You briefed the user — follow their preferences.' if briefing_context else ''}"""
 
+        # Separate the core goal from any large materials/context
+        # so we can send materials to the manager once but not re-send to every worker
+        goal_summary = goal
+        materials_context = ""
+        if len(goal) > 2000:
+            # Summarize the materials so workers get the gist, not the full blob
+            print(f"\n{DIM}Summarizing materials for workers...{RESET}", end="", flush=True)
+            mat_response = self._haiku_llm.call(
+                "Extract the core requirements and key details from this goal + materials. "
+                "Keep all specific requirements, constraints, and data. Be thorough but concise.",
+                goal[:8000],
+                max_tokens=512,
+            )
+            self.spending.track(mat_response.input_tokens, mat_response.output_tokens, "summarizer")
+            materials_context = mat_response.text.strip()
+            print(f"\r{' '*50}\r", end="")
+
+        # Store for use by _run_single and _build_worker_prompt
+        self._materials_context = materials_context
+
         conversation = []
         if briefing_context:
             conversation.append(briefing_context)
@@ -430,8 +468,17 @@ After each result, decide: delegate more or DONE.{' You briefed the user — fol
 
         for iteration in range(8):  # max 8 iterations
             # Build the prompt — keep goal + briefing, but only last 4 conversation entries
-            # to avoid resending the entire history every turn
-            core = conversation[:2]  # goal (+ briefing if present)
+            # to avoid resending the entire history every turn.
+            # After first iteration, use summarized goal if available to save tokens.
+            if iteration == 0 or not materials_context:
+                core = conversation[:2]  # full goal (+ briefing if present)
+            else:
+                # After first iteration, use condensed goal for manager
+                core_goal = goal_summary[:2000] if len(goal) > 2000 else goal
+                core = []
+                if briefing_context:
+                    core.append(briefing_context)
+                core.append(f"GOAL (condensed): {core_goal}\nKEY DETAILS: {materials_context}")
             recent = conversation[2:][-4:] if len(conversation) > 2 else []
             prompt = "\n\n".join(core + recent)
             if completed:
@@ -460,13 +507,18 @@ After each result, decide: delegate more or DONE.{' You briefed the user — fol
             delegations = _parse_delegations(manager_text, agents)
 
             if not delegations:
-                # If no delegation found but we have results, treat as done
                 if completed:
+                    # Manager didn't use DONE: but stopped delegating — treat as implicit done
+                    print(f"\n  {YELLOW}⚠ Manager response had no delegations. Treating as done.{RESET}")
+                    print(f"  {DIM}Response was: {manager_text[:200]}{RESET}")
                     summary = manager_text
                     break
-                # First iteration with no delegation — try once more with clearer prompt
+                # First iteration with no delegation — retry with clearer prompt
+                # BUT count this as an iteration to prevent infinite loops
+                print(f"\n  {YELLOW}⚠ Manager didn't delegate. Retrying with clearer prompt...{RESET}")
+                print(f"  {DIM}Response was: {manager_text[:200]}{RESET}")
                 conversation.append(f"[System] Please respond with DELEGATE: [agent-type] description")
-                continue
+                # NOTE: loop naturally increments iteration via range(8), preventing infinite retry
 
             # Show what the manager decided (reasoning before delegations)
             first_keyword = "PARALLEL:" if delegations[0].get("parallel") else "DELEGATE:"
