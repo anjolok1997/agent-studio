@@ -1,16 +1,32 @@
 # Agent Studio
 
-> **Status: no longer maintained (November 2026).**
-> I built agent-studio to learn how multi-agent orchestration works: a manager
-> agent delegating to specialists, with permissions, sandboxed tools, and an
-> audit log. Since then, Claude Code added native subagents with per-agent
-> tools, models, permissions and hooks, which cover most of what this does,
-> and do it faster. I've stopped developing agent-studio and moved my focus to
-> [claude-agency](https://github.com/anjolok1997/claude-agency), which builds
-> on Claude Code's subagents instead of re-implementing them.
->
-> The code still runs, but it's slow (it starts a new Claude CLI process for
-> every call). It's here as a record of what I built and learned.
+## What I built and why I stopped
+
+**Archived and read-only (November 2026).** The code still runs. The project
+I work on now is [runtriage](https://github.com/anjolok1997/runtriage).
+
+I built this to learn multi-agent orchestration on the Claude CLI. A manager
+agent agrees the approach, then delegates subtasks to specialist personas
+(markdown files, plus the
+[agency-agents](https://github.com/msitarzewski/agency-agents) library).
+Independent subtasks can run together.
+
+Around that loop: a curated, version-pinned MCP allowlist (other packages
+need `--allow-custom`); a Docker sandbox for those servers (non-root,
+`npm install --ignore-scripts`, dropped capabilities, read-only root,
+`--network=none` when they need no network); a JSON audit log in `logs/`
+(goal, delegations, permission checks, escalations, token use); and a hard
+spend cap — 100,000 API tokens, or 50 turns on CLI login — with warnings
+at 50%, 75%, and 90%.
+
+What I learned: the manager is a prompt loop, and every CLI call starts a
+new `claude` process, so runs were slow. A second model reviewing the first
+shared the worker's blind spots, so each result is a human spot-check.
+Claude Code's native subagents — per-agent tools, models, permissions, and
+hooks — cover this orchestration and do it faster. I continued that work in
+[claude-agency](https://github.com/anjolok1997/claude-agency).
+
+---
 
 A wrapper around Claude that coordinates specialist AI agents to handle multi-step tasks. You describe what you need, discuss the approach with a manager agent, and a team of specialists does the work — using the tools you've already connected to Claude.
 
